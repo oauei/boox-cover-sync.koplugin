@@ -31,7 +31,7 @@ Key features include:
 ### Optional Integrations
 
 - [kokomga-bookshelf-bridge.koplugin](https://github.com/oauei/kokomga-bookshelf-bridge.koplugin): Provides shared document classification if present (a standalone classifier is also included as a fallback).
-- [Kokomga](https://github.com/zenf/kokomga): Automatically places `.cover.jpg` in downloaded series folders, which this plugin uses for Manga series covers.
+- [Kokomga](https://github.com/JimDBh/kokomga.koplugin): Automatically places `.cover.jpg` in downloaded series folders, which this plugin uses for Manga series covers.
 
 ## Installation
 
