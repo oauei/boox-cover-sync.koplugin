@@ -247,6 +247,11 @@ end
 
 function BooxCoverSync:init()
     BooxCoverSync.instance = self
+
+    if self.ui and self.ui.menu then
+        self.ui.menu:registerToMainMenu(self)
+    end
+
     self:loadSettings()
 
     if not UIManager._boox_cover_sync_patched then
