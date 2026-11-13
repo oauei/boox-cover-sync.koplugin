@@ -46,25 +46,34 @@ local function copy_file(src, dst)
     return true
 end
 
+local _dir_cover_cache = {}
+
 local function getDirectoryCover(filepath)
     if type(filepath) ~= "string" or filepath == "" then return nil end
     local dir = filepath:match("^(.*)/[^/]+$")
     if not dir or dir == "" then return nil end
+
+    if _dir_cover_cache[dir] ~= nil then
+        return _dir_cover_cache[dir] or nil
+    end
 
     local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
     local candidates = { ".cover.jpg", ".cover.png", ".cover.webp", ".cover", "cover.jpg", "cover.png", "folder.jpg" }
     for _, name in ipairs(candidates) do
         local p = dir .. "/" .. name
         if ok_lfs and lfs and lfs.attributes(p, "mode") == "file" then
+            _dir_cover_cache[dir] = p
             return p
         else
             local f = io.open(p, "rb")
             if f then
                 f:close()
+                _dir_cover_cache[dir] = p
                 return p
             end
         end
     end
+    _dir_cover_cache[dir] = false
     return nil
 end
 
@@ -108,6 +117,8 @@ function BooxCoverSync:loadSettings()
         "fallback_path",
         "/sdcard/Pictures/Screensaver/fallback.png"
     )
+    self._fallback_active = false
+    self._pending_fallback_timer = nil
 end
 
 function BooxCoverSync:saveSettings()
@@ -119,6 +130,11 @@ function BooxCoverSync:saveSettings()
 end
 
 function BooxCoverSync:applyBookCover(filepath)
+    if self._pending_fallback_timer then
+        UIManager:unschedule(self._pending_fallback_timer)
+        self._pending_fallback_timer = nil
+    end
+
     if not self.enabled then return end
     local ok_dev, Device = pcall(require, "device")
     if not (ok_dev and Device and Device.isAndroid and Device:isAndroid()) then
@@ -141,6 +157,7 @@ function BooxCoverSync:applyBookCover(filepath)
     if is_manga then
         local series_cover = getDirectoryCover(filepath)
         if series_cover and copy_file(series_cover, dest) then
+            self._fallback_active = false
             logger.info("[BooxCoverSync] Copied Manga series directory cover to:", dest)
             return
         end
@@ -151,6 +168,7 @@ function BooxCoverSync:applyBookCover(filepath)
     local ok_ds, DocSettings = pcall(require, "docsettings")
     local cover_src = ok_ds and DocSettings and DocSettings.findCustomCoverFile and DocSettings:findCustomCoverFile(filepath)
     if cover_src and copy_file(cover_src, dest) then
+        self._fallback_active = false
         logger.info("[BooxCoverSync] Copied sidecar cover to:", dest)
         return
     end
@@ -163,6 +181,7 @@ function BooxCoverSync:applyBookCover(filepath)
             if img and img.writeToFile then
                 img:writeToFile(dest, "png")
                 img:free()
+                self._fallback_active = false
                 logger.info("[BooxCoverSync] Rendered document cover to:", dest)
                 return
             end
@@ -181,13 +200,18 @@ function BooxCoverSync:applyBookCover(filepath)
     end
     if coverimage and coverimage.createCoverImage and ui and ui.doc_settings then
         pcall(function() coverimage:createCoverImage(ui.doc_settings) end)
+        self._fallback_active = false
     end
 end
 
-function BooxCoverSync:restoreFallback()
+function BooxCoverSync:restoreFallback(force)
     if not self.enabled then return end
     local ok_dev, Device = pcall(require, "device")
     if not (ok_dev and Device and Device.isAndroid and Device:isAndroid()) then
+        return
+    end
+
+    if not force and self._fallback_active then
         return
     end
 
@@ -210,12 +234,14 @@ function BooxCoverSync:restoreFallback()
 
     if fallback_exists then
         if copy_file(fallback, dest) then
+            self._fallback_active = true
             logger.info("[BooxCoverSync] Restored fallback screensaver from:", fallback)
         else
             logger.err("[BooxCoverSync] Failed to copy fallback screensaver from:", fallback, "to:", dest)
         end
     else
         pcall(os.remove, dest)
+        self._fallback_active = true
     end
 end
 
@@ -229,7 +255,11 @@ function BooxCoverSync:init()
         UIManager.quit = function(self_ui, ...)
             pcall(function()
                 if BooxCoverSync.instance then
-                    BooxCoverSync.instance:restoreFallback()
+                    if BooxCoverSync.instance._pending_fallback_timer then
+                        UIManager:unschedule(BooxCoverSync.instance._pending_fallback_timer)
+                        BooxCoverSync.instance._pending_fallback_timer = nil
+                    end
+                    BooxCoverSync.instance:restoreFallback(false)
                 end
             end)
             return orig_quit(self_ui, ...)
@@ -246,19 +276,38 @@ function BooxCoverSync:onReaderReady()
 end
 
 function BooxCoverSync:onCloseDocument()
-    self:restoreFallback()
+    if self._pending_fallback_timer then
+        UIManager:unschedule(self._pending_fallback_timer)
+        self._pending_fallback_timer = nil
+    end
+    self._pending_fallback_timer = UIManager:scheduleIn(0.2, function()
+        self._pending_fallback_timer = nil
+        self:restoreFallback()
+    end)
 end
 
 function BooxCoverSync:onExit()
-    self:restoreFallback()
+    if self._pending_fallback_timer then
+        UIManager:unschedule(self._pending_fallback_timer)
+        self._pending_fallback_timer = nil
+    end
+    self:restoreFallback(false)
 end
 
 function BooxCoverSync:onClose()
-    self:restoreFallback()
+    if self._pending_fallback_timer then
+        UIManager:unschedule(self._pending_fallback_timer)
+        self._pending_fallback_timer = nil
+    end
+    self:restoreFallback(false)
 end
 
 function BooxCoverSync:onRestart()
-    self:restoreFallback()
+    if self._pending_fallback_timer then
+        UIManager:unschedule(self._pending_fallback_timer)
+        self._pending_fallback_timer = nil
+    end
+    self:restoreFallback(false)
 end
 
 function BooxCoverSync:addToMainMenu(menu_items)
