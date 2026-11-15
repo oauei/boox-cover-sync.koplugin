@@ -10,6 +10,13 @@ local Notification = require("ui/widget/notification")
 local logger = require("logger")
 local _ = require("gettext")
 
+-- Hoisted optional modules
+local ok_dev, Device = pcall(require, "device")
+local ok_u, util = pcall(require, "util")
+local ok_fu, ffiutil = pcall(require, "ffi/util")
+local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+local ok_ds, DocSettings = pcall(require, "docsettings")
+
 local BooxCoverSync = WidgetContainer:extend{
     name = "boox_cover_sync",
     is_doc_only = false,
@@ -17,7 +24,9 @@ local BooxCoverSync = WidgetContainer:extend{
 
 local function copy_file(src, dst)
     if not src or not dst or src == "" or dst == "" then return false end
-    local ok_u, util = pcall(require, "util")
+    if src == dst then return true end
+
+    if not (ok_u and util) then ok_u, util = pcall(require, "util") end
     if ok_u and util and util.makePath then
         local dest_dir = dst:match("^(.*)/[^/]+$")
         if dest_dir then util.makePath(dest_dir .. "/") end
@@ -36,11 +45,12 @@ local function copy_file(src, dst)
         rf:close()
         return false
     end
-    local data = rf:read("*a")
-    if data then
-        wf:write(data)
-        wf:flush()
+    while true do
+        local chunk = rf:read(65536)
+        if not chunk then break end
+        wf:write(chunk)
     end
+    wf:flush()
     rf:close()
     wf:close()
     return true
@@ -105,7 +115,7 @@ end
 function BooxCoverSync:loadSettings()
     local path = DataStorage:getSettingsDir() .. "/boox_cover_sync.lua"
     self.settings_file = LuaSettings:open(path)
-    local ok_dev, Device = pcall(require, "device")
+    if not (ok_dev and Device) then ok_dev, Device = pcall(require, "device") end
     local is_android = ok_dev and Device and Device.isAndroid and Device:isAndroid() or false
 
     self.enabled = self.settings_file:readSetting("enabled", is_android)
@@ -119,6 +129,7 @@ function BooxCoverSync:loadSettings()
     )
     self._fallback_active = false
     self._pending_fallback_timer = nil
+    self._last_applied_cover = nil
 end
 
 function BooxCoverSync:saveSettings()
@@ -129,6 +140,28 @@ function BooxCoverSync:saveSettings()
     self.settings_file:flush()
 end
 
+local function isPermittedScreensaverPath(p)
+    if not p or type(p) ~= "string" or p == "" then return false end
+    if p:find("%z") or p:find("%.%.") or p:lower():find("%%2e%%2e") then
+        return false
+    end
+    -- Must not target sensitive system or settings paths
+    if p:find("^/dev/") or p:find("^/proc/") or p:find("^/sys/") or p:find("^/etc/")
+        or p:find("^/system/") or p:find("/data/data/") or p:find("settings/reader%.lua") or p:find("/%.sdr/") then
+        return false
+    end
+    -- Permitted: Screensaver / screensavers directories, or standard test tmp locations
+    if p:find("/[Ss]creensavers?/") or p:find("^/sdcard/Pictures/") or p:find("^/tmp/") then
+        return true
+    end
+    -- Fallback: allow if ending in standard image extensions and inside /sdcard or tmp
+    if (p:find("^/sdcard/") or p:find("^/tmp/")) and (p:find("%.png$") or p:find("%.jpe?g$")) then
+        return true
+    end
+    return false
+end
+BooxCoverSync.isPermittedScreensaverPath = isPermittedScreensaverPath
+
 function BooxCoverSync:applyBookCover(filepath)
     if self._pending_fallback_timer then
         UIManager:unschedule(self._pending_fallback_timer)
@@ -136,7 +169,7 @@ function BooxCoverSync:applyBookCover(filepath)
     end
 
     if not self.enabled then return end
-    local ok_dev, Device = pcall(require, "device")
+    if not (ok_dev and Device) then ok_dev, Device = pcall(require, "device") end
     if not (ok_dev and Device and Device.isAndroid and Device:isAndroid()) then
         return
     end
@@ -146,7 +179,10 @@ function BooxCoverSync:applyBookCover(filepath)
     if not filepath then return end
 
     local dest = self.screensaver_path or "/sdcard/Pictures/Screensaver/koreaderCover.png"
-    local ok_u, util = pcall(require, "util")
+    if not isPermittedScreensaverPath(dest) then
+        dest = "/sdcard/Pictures/Screensaver/koreaderCover.png"
+    end
+    if not (ok_u and util) then ok_u, util = pcall(require, "util") end
     if ok_u and util and util.makePath then
         local dest_dir = dest:match("^(.*)/[^/]+$")
         if dest_dir then util.makePath(dest_dir .. "/") end
@@ -156,21 +192,35 @@ function BooxCoverSync:applyBookCover(filepath)
     local is_manga = isMangaDocument(ui and ui.document, filepath)
     if is_manga then
         local series_cover = getDirectoryCover(filepath)
-        if series_cover and copy_file(series_cover, dest) then
-            self._fallback_active = false
-            logger.info("[BooxCoverSync] Copied Manga series directory cover to:", dest)
-            return
+        if series_cover then
+            if self._last_applied_cover == series_cover then
+                self._fallback_active = false
+                return
+            end
+            if copy_file(series_cover, dest) then
+                self._last_applied_cover = series_cover
+                self._fallback_active = false
+                logger.info("[BooxCoverSync] Copied Manga series directory cover to:", dest)
+                return
+            end
         end
         logger.info("[BooxCoverSync] Manga series directory cover not found, falling back to chapter cover")
     end
 
     -- 2. Check if sidecar cover exists (standard for Light Novels, fallback for Manga)
-    local ok_ds, DocSettings = pcall(require, "docsettings")
+    if not (ok_ds and DocSettings) then ok_ds, DocSettings = pcall(require, "docsettings") end
     local cover_src = ok_ds and DocSettings and DocSettings.findCustomCoverFile and DocSettings:findCustomCoverFile(filepath)
-    if cover_src and copy_file(cover_src, dest) then
-        self._fallback_active = false
-        logger.info("[BooxCoverSync] Copied sidecar cover to:", dest)
-        return
+    if cover_src then
+        if self._last_applied_cover == cover_src then
+            self._fallback_active = false
+            return
+        end
+        if copy_file(cover_src, dest) then
+            self._last_applied_cover = cover_src
+            self._fallback_active = false
+            logger.info("[BooxCoverSync] Copied sidecar cover to:", dest)
+            return
+        end
     end
 
     -- 3. Render document cover via filemanagerbookinfo (fallback)
@@ -206,7 +256,7 @@ end
 
 function BooxCoverSync:restoreFallback(force)
     if not self.enabled then return end
-    local ok_dev, Device = pcall(require, "device")
+    if not (ok_dev and Device) then ok_dev, Device = pcall(require, "device") end
     if not (ok_dev and Device and Device.isAndroid and Device:isAndroid()) then
         return
     end
@@ -215,9 +265,13 @@ function BooxCoverSync:restoreFallback(force)
         return
     end
 
+    self._last_applied_cover = nil
     local dest = self.screensaver_path or "/sdcard/Pictures/Screensaver/koreaderCover.png"
+    if not isPermittedScreensaverPath(dest) then
+        dest = "/sdcard/Pictures/Screensaver/koreaderCover.png"
+    end
     local fallback = self.fallback_path or "/sdcard/Pictures/Screensaver/fallback.png"
-    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not (ok_lfs and lfs) then ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs") end
 
     local fallback_exists = false
     if fallback and fallback ~= "" then
