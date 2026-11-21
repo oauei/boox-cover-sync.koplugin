@@ -22,37 +22,81 @@ local BooxCoverSync = WidgetContainer:extend{
     is_doc_only = false,
 }
 
+local function isRegularFile(p)
+    if type(p) ~= "string" or p == "" then return false end
+    if not (ok_lfs and lfs) then ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs") end
+    if ok_lfs and lfs then
+        local attr_fn = lfs.symlinkattributes or lfs.attributes
+        if type(attr_fn) == "function" then
+            local ok_a, mode = pcall(attr_fn, p, "mode")
+            return ok_a and mode == "file"
+        end
+    end
+    local f = io.open(p, "rb")
+    if f then
+        f:close()
+        return true
+    end
+    return false
+end
+
+local function isSymlink(p)
+    if type(p) ~= "string" or p == "" then return false end
+    if not (ok_lfs and lfs) then ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs") end
+    if ok_lfs and lfs and type(lfs.symlinkattributes) == "function" then
+        local ok_a, mode = pcall(lfs.symlinkattributes, p, "mode")
+        return ok_a and mode == "link"
+    end
+    return false
+end
+
 local function copy_file(src, dst)
-    if not src or not dst or src == "" or dst == "" then return false end
+    if type(src) ~= "string" or type(dst) ~= "string" or src == "" or dst == "" then return false end
     if src == dst then return true end
+    if not isRegularFile(src) or isSymlink(dst) then return false end
 
     if not (ok_u and util) then ok_u, util = pcall(require, "util") end
     if ok_u and util and util.makePath then
         local dest_dir = dst:match("^(.*)/[^/]+$")
-        if dest_dir then util.makePath(dest_dir .. "/") end
+        if dest_dir then pcall(util.makePath, dest_dir .. "/") end
     end
 
-    local ok_fu, ffiutil = pcall(require, "ffi/util")
-    if ok_fu and ffiutil and ffiutil.copyFile then
-        local ok, res = pcall(ffiutil.copyFile, src, dst)
-        if ok and res then return true end
+    local ok_f, fu = pcall(require, "ffi/util")
+    if ok_f and fu and fu.copyFile then
+        local ok, res = pcall(fu.copyFile, src, dst)
+        if ok and res == true then return true end
     end
 
     local rf = io.open(src, "rb")
     if not rf then return false end
-    local wf = io.open(dst, "wb")
+    local tmp = dst .. ".tmp"
+    local wf = io.open(tmp, "wb")
     if not wf then
         rf:close()
         return false
     end
+    local write_ok = true
     while true do
         local chunk = rf:read(65536)
         if not chunk then break end
-        wf:write(chunk)
+        if not wf:write(chunk) then
+            write_ok = false
+            break
+        end
     end
-    wf:flush()
     rf:close()
-    wf:close()
+    if write_ok then
+        write_ok = (wf:flush() ~= nil)
+    end
+    local close_ok = wf:close()
+    if not write_ok or not close_ok then
+        pcall(os.remove, tmp)
+        return false
+    end
+    if not os.rename(tmp, dst) then
+        pcall(os.remove, tmp)
+        return false
+    end
     return true
 end
 
@@ -63,34 +107,26 @@ local function getDirectoryCover(filepath)
     local dir = filepath:match("^(.*)/[^/]+$")
     if not dir or dir == "" then return nil end
 
-    if _dir_cover_cache[dir] ~= nil then
-        return _dir_cover_cache[dir] or nil
+    if type(_dir_cover_cache[dir]) == "string" and isRegularFile(_dir_cover_cache[dir]) then
+        return _dir_cover_cache[dir]
     end
 
-    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
     local candidates = { ".cover.jpg", ".cover.png", ".cover.webp", ".cover", "cover.jpg", "cover.png", "folder.jpg" }
     for _, name in ipairs(candidates) do
         local p = dir .. "/" .. name
-        if ok_lfs and lfs and lfs.attributes(p, "mode") == "file" then
+        if isRegularFile(p) then
             _dir_cover_cache[dir] = p
             return p
-        else
-            local f = io.open(p, "rb")
-            if f then
-                f:close()
-                _dir_cover_cache[dir] = p
-                return p
-            end
         end
     end
-    _dir_cover_cache[dir] = false
     return nil
 end
 
 local function isMangaDocument(document, filepath)
     local ok_b, Bridge = pcall(require, "lib/bridge_menu_patch")
     if ok_b and Bridge and Bridge.isMangaDocument then
-        return Bridge.isMangaDocument(document, filepath)
+        local ok_m, res = pcall(Bridge.isMangaDocument, document, filepath)
+        if ok_m then return res end
     end
     if type(filepath) ~= "string" then return false end
     local lower = filepath:lower()
@@ -102,10 +138,12 @@ local function isMangaDocument(document, filepath)
         return false
     end
     if lower:match("%.pdf$") then
-        if document and document.getPageText then
-            local text = document:getPageText(1) or ""
-            local _, count = text:gsub("%S+", "")
-            return count <= 20
+        if document and type(document.getPageText) == "function" then
+            local ok_t, text = pcall(document.getPageText, document, 1)
+            if ok_t and type(text) == "string" then
+                local _, count = text:gsub("%S+", "")
+                return count <= 20
+            end
         end
         return false
     end
@@ -142,20 +180,23 @@ end
 
 local function isPermittedScreensaverPath(p)
     if not p or type(p) ~= "string" or p == "" then return false end
+    if p:sub(1, 1) ~= "/" then return false end
     if p:find("%z") or p:find("%.%.") or p:lower():find("%%2e%%2e") then
         return false
     end
     -- Must not target sensitive system or settings paths
     if p:find("^/dev/") or p:find("^/proc/") or p:find("^/sys/") or p:find("^/etc/")
-        or p:find("^/system/") or p:find("/data/data/") or p:find("settings/reader%.lua") or p:find("/%.sdr/") then
+        or p:find("^/system/") or p:find("^/data/") or p:find("/data/data/") or p:find("settings/reader%.lua") or p:find("/%.sdr/") then
         return false
     end
-    -- Permitted: Screensaver / screensavers directories, or standard test tmp locations
+    -- Permitted roots: anchored under /sdcard/, /storage/emulated/, or /tmp/
+    local in_allowed_root = p:find("^/sdcard/") or p:find("^/storage/emulated/") or p:find("^/tmp/")
+    if not in_allowed_root then return false end
     if p:find("/[Ss]creensavers?/") or p:find("^/sdcard/Pictures/") or p:find("^/tmp/") then
         return true
     end
-    -- Fallback: allow if ending in standard image extensions and inside /sdcard or tmp
-    if (p:find("^/sdcard/") or p:find("^/tmp/")) and (p:find("%.png$") or p:find("%.jpe?g$")) then
+    local lower = p:lower()
+    if lower:find("%.png$") or lower:find("%.jpe?g$") or lower:find("%.webp$") then
         return true
     end
     return false
@@ -163,11 +204,6 @@ end
 BooxCoverSync.isPermittedScreensaverPath = isPermittedScreensaverPath
 
 function BooxCoverSync:applyBookCover(filepath)
-    if self._pending_fallback_timer then
-        UIManager:unschedule(self._pending_fallback_timer)
-        self._pending_fallback_timer = nil
-    end
-
     if not self.enabled then return end
     if not (ok_dev and Device) then ok_dev, Device = pcall(require, "device") end
     if not (ok_dev and Device and Device.isAndroid and Device:isAndroid()) then
@@ -177,6 +213,11 @@ function BooxCoverSync:applyBookCover(filepath)
     local ui = self.ui
     filepath = filepath or (ui and ui.document and ui.document.file)
     if not filepath then return end
+
+    if self._pending_fallback_timer then
+        UIManager:unschedule(self._pending_fallback_timer)
+        self._pending_fallback_timer = nil
+    end
 
     local dest = self.screensaver_path or "/sdcard/Pictures/Screensaver/koreaderCover.png"
     if not isPermittedScreensaverPath(dest) then
@@ -227,18 +268,28 @@ function BooxCoverSync:applyBookCover(filepath)
     if ui and ui.document then
         local ok_bi, FMBookInfo = pcall(require, "apps/filemanager/filemanagerbookinfo")
         if ok_bi and FMBookInfo and FMBookInfo.getCoverImage then
-            local img = FMBookInfo:getCoverImage(ui.document)
-            if img and img.writeToFile then
-                img:writeToFile(dest, "png")
-                img:free()
-                self._fallback_active = false
-                logger.info("[BooxCoverSync] Rendered document cover to:", dest)
-                return
+            local ok_img, img = pcall(FMBookInfo.getCoverImage, FMBookInfo, ui.document)
+            if ok_img and img then
+                local ok_w, res_w = false, nil
+                if type(img.writeToFile) == "function" then
+                    ok_w, res_w = pcall(img.writeToFile, img, dest, "png")
+                end
+                if type(img.free) == "function" then
+                    pcall(img.free, img)
+                end
+                if ok_w and res_w ~= false then
+                    self._last_applied_cover = nil
+                    self._fallback_active = false
+                    logger.info("[BooxCoverSync] Rendered document cover to:", dest)
+                    return
+                elseif not ok_w then
+                    logger.warn("[BooxCoverSync] Failed to write rendered cover:", tostring(res_w))
+                end
             end
         end
     end
 
-    -- 3. Trigger coverimage plugin if loaded
+    -- 4. Trigger coverimage plugin if loaded
     local coverimage = ui and ui.coverimage
     if not coverimage and ui and ui.plugins then
         for _, plugin in ipairs(ui.plugins) do
@@ -249,8 +300,13 @@ function BooxCoverSync:applyBookCover(filepath)
         end
     end
     if coverimage and coverimage.createCoverImage and ui and ui.doc_settings then
-        pcall(function() coverimage:createCoverImage(ui.doc_settings) end)
-        self._fallback_active = false
+        local ok_ci, err_ci = pcall(coverimage.createCoverImage, coverimage, ui.doc_settings)
+        if ok_ci then
+            self._last_applied_cover = nil
+            self._fallback_active = false
+        else
+            logger.warn("[BooxCoverSync] coverimage:createCoverImage failed:", tostring(err_ci))
+        end
     end
 end
 
@@ -268,25 +324,13 @@ function BooxCoverSync:restoreFallback(force)
     self._last_applied_cover = nil
     local dest = self.screensaver_path or "/sdcard/Pictures/Screensaver/koreaderCover.png"
     if not isPermittedScreensaverPath(dest) then
+        logger.warn("[BooxCoverSync] Unpermitted screensaver_path overridden to default:", tostring(dest))
         dest = "/sdcard/Pictures/Screensaver/koreaderCover.png"
     end
     local fallback = self.fallback_path or "/sdcard/Pictures/Screensaver/fallback.png"
-    if not (ok_lfs and lfs) then ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs") end
+    local fallback_valid = isPermittedScreensaverPath(fallback) and isRegularFile(fallback)
 
-    local fallback_exists = false
-    if fallback and fallback ~= "" then
-        if ok_lfs and lfs and lfs.attributes(fallback, "mode") == "file" then
-            fallback_exists = true
-        else
-            local tf = io.open(fallback, "rb")
-            if tf then
-                fallback_exists = true
-                tf:close()
-            end
-        end
-    end
-
-    if fallback_exists then
+    if fallback_valid then
         if copy_file(fallback, dest) then
             self._fallback_active = true
             logger.info("[BooxCoverSync] Restored fallback screensaver from:", fallback)
@@ -294,7 +338,10 @@ function BooxCoverSync:restoreFallback(force)
             logger.err("[BooxCoverSync] Failed to copy fallback screensaver from:", fallback, "to:", dest)
         end
     else
-        pcall(os.remove, dest)
+        local ok_rm, rm_err = os.remove(dest)
+        if not ok_rm and rm_err then
+            logger.dbg("[BooxCoverSync] Fallback missing/invalid; os.remove(dest):", tostring(rm_err))
+        end
         self._fallback_active = true
     end
 end
@@ -380,9 +427,12 @@ function BooxCoverSync:addToMainMenu(menu_items)
                     text = _("Enabled"),
                     checked_func = function() return self.enabled end,
                     keep_menu_open = true,
-                    callback = function()
+                    callback = function(touchmenu_instance)
                         self.enabled = not self.enabled
                         self:saveSettings()
+                        if touchmenu_instance and touchmenu_instance.updateItems then
+                            pcall(touchmenu_instance.updateItems, touchmenu_instance)
+                        end
                     end,
                 },
                 {
@@ -403,8 +453,13 @@ function BooxCoverSync:addToMainMenu(menu_items)
                                             local p = d:getInputText()
                                             UIManager:close(d)
                                             if p and p ~= "" then
-                                                self.screensaver_path = p
-                                                self:saveSettings()
+                                                if isPermittedScreensaverPath(p) then
+                                                    self.screensaver_path = p
+                                                    self._last_applied_cover = nil
+                                                    self:saveSettings()
+                                                else
+                                                    UIManager:show(Notification:new{ text = _("Invalid screensaver path (must be under /sdcard/ or /storage/emulated/).") })
+                                                end
                                             end
                                         end,
                                     },
@@ -432,8 +487,12 @@ function BooxCoverSync:addToMainMenu(menu_items)
                                             local p = d:getInputText()
                                             UIManager:close(d)
                                             if p and p ~= "" then
-                                                self.fallback_path = p
-                                                self:saveSettings()
+                                                if isPermittedScreensaverPath(p) then
+                                                    self.fallback_path = p
+                                                    self:saveSettings()
+                                                else
+                                                    UIManager:show(Notification:new{ text = _("Invalid fallback path (must be under /sdcard/ or /storage/emulated/).") })
+                                                end
                                             end
                                         end,
                                     },
