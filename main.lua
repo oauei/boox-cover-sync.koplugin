@@ -17,9 +17,23 @@ local ok_fu, ffiutil = pcall(require, "ffi/util")
 local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
 local ok_ds, DocSettings = pcall(require, "docsettings")
 
+local ok_sc, ScreensaverCapture = pcall(require, "lib/screensaver_capture")
+if not (ok_sc and ScreensaverCapture) then
+    local info = debug and debug.getinfo and debug.getinfo(1, "S")
+    local base_dir = info and type(info.source) == "string" and info.source:match("^@(.+)/[^/]+$")
+    if base_dir then
+        local ok_df, mod = pcall(dofile, base_dir .. "/lib/screensaver_capture.lua")
+        if ok_df and mod then
+            ok_sc, ScreensaverCapture = true, mod
+        end
+    end
+end
+
 local BooxCoverSync = WidgetContainer:extend{
     name = "boox_cover_sync",
     is_doc_only = false,
+    PAGE_UPDATE_DEBOUNCE_S = 1.5,
+    READER_READY_DEFER_S = 1.5,
 }
 
 local function isRegularFile(p)
@@ -157,6 +171,8 @@ function BooxCoverSync:loadSettings()
     local is_android = ok_dev and Device and Device.isAndroid and Device:isAndroid() or false
 
     self.enabled = self.settings_file:readSetting("enabled", is_android)
+    self.use_screensaver_pipeline = self.settings_file:readSetting("use_screensaver_pipeline", true)
+    self.update_on_page_turn = self.settings_file:readSetting("update_on_page_turn", false)
     self.screensaver_path = self.settings_file:readSetting(
         "screensaver_path",
         "/sdcard/Pictures/Screensaver/koreaderCover.png"
@@ -167,12 +183,17 @@ function BooxCoverSync:loadSettings()
     )
     self._fallback_active = false
     self._pending_fallback_timer = nil
+    self._pending_ready_timer = nil
+    self._pending_page_timer = nil
+    self._pipeline_dirty = false
     self._last_applied_cover = nil
 end
 
 function BooxCoverSync:saveSettings()
     if not self.settings_file then return end
     self.settings_file:saveSetting("enabled", self.enabled)
+    self.settings_file:saveSetting("use_screensaver_pipeline", self.use_screensaver_pipeline)
+    self.settings_file:saveSetting("update_on_page_turn", self.update_on_page_turn)
     self.settings_file:saveSetting("screensaver_path", self.screensaver_path)
     self.settings_file:saveSetting("fallback_path", self.fallback_path)
     self.settings_file:flush()
@@ -218,6 +239,14 @@ function BooxCoverSync:applyBookCover(filepath)
         UIManager:unschedule(self._pending_fallback_timer)
         self._pending_fallback_timer = nil
     end
+    if self._pending_ready_timer then
+        UIManager:unschedule(self._pending_ready_timer)
+        self._pending_ready_timer = nil
+    end
+    if self._pending_page_timer then
+        UIManager:unschedule(self._pending_page_timer)
+        self._pending_page_timer = nil
+    end
 
     local dest = self.screensaver_path or "/sdcard/Pictures/Screensaver/koreaderCover.png"
     if not isPermittedScreensaverPath(dest) then
@@ -229,18 +258,42 @@ function BooxCoverSync:applyBookCover(filepath)
         if dest_dir then util.makePath(dest_dir .. "/") end
     end
 
-    -- 1. For Manga entries, prefer the series cover from the chapter directory (.cover.jpg)
     local is_manga = isMangaDocument(ui and ui.document, filepath)
+    local series_cover = is_manga and getDirectoryCover(filepath) or nil
+
+    -- 0. KOReader native screensaver pipeline (supports cover-based user patches)
+    if self.use_screensaver_pipeline and ok_sc and ScreensaverCapture
+        and type(ScreensaverCapture.captureToFile) == "function"
+    then
+        local ok_cap, cap_err = ScreensaverCapture.captureToFile({
+            ui = ui,
+            filepath = filepath,
+            dest = dest,
+            manga_cover_path = series_cover,
+            ensure_default_type = true,
+        })
+        if ok_cap then
+            self._last_applied_cover = nil
+            self._fallback_active = false
+            self._pipeline_dirty = false
+            logger.info("[BooxCoverSync] Rendered screensaver via KOReader pipeline to:", dest)
+            return
+        end
+        logger.warn("[BooxCoverSync] Screensaver pipeline failed (" .. tostring(cap_err) .. "), falling back to raw cover")
+    end
+
+    -- 1. For Manga entries, prefer the series cover from the chapter directory (.cover.jpg)
     if is_manga then
-        local series_cover = getDirectoryCover(filepath)
         if series_cover then
             if self._last_applied_cover == series_cover then
                 self._fallback_active = false
+                self._pipeline_dirty = false
                 return
             end
             if copy_file(series_cover, dest) then
                 self._last_applied_cover = series_cover
                 self._fallback_active = false
+                self._pipeline_dirty = false
                 logger.info("[BooxCoverSync] Copied Manga series directory cover to:", dest)
                 return
             end
@@ -254,11 +307,13 @@ function BooxCoverSync:applyBookCover(filepath)
     if cover_src then
         if self._last_applied_cover == cover_src then
             self._fallback_active = false
+            self._pipeline_dirty = false
             return
         end
         if copy_file(cover_src, dest) then
             self._last_applied_cover = cover_src
             self._fallback_active = false
+            self._pipeline_dirty = false
             logger.info("[BooxCoverSync] Copied sidecar cover to:", dest)
             return
         end
@@ -280,6 +335,7 @@ function BooxCoverSync:applyBookCover(filepath)
                 if ok_w and res_w ~= false then
                     self._last_applied_cover = nil
                     self._fallback_active = false
+                    self._pipeline_dirty = false
                     logger.info("[BooxCoverSync] Rendered document cover to:", dest)
                     return
                 elseif not ok_w then
@@ -304,6 +360,7 @@ function BooxCoverSync:applyBookCover(filepath)
         if ok_ci then
             self._last_applied_cover = nil
             self._fallback_active = false
+            self._pipeline_dirty = false
         else
             logger.warn("[BooxCoverSync] coverimage:createCoverImage failed:", tostring(err_ci))
         end
@@ -365,6 +422,15 @@ function BooxCoverSync:init()
                         UIManager:unschedule(BooxCoverSync.instance._pending_fallback_timer)
                         BooxCoverSync.instance._pending_fallback_timer = nil
                     end
+                    if BooxCoverSync.instance._pending_ready_timer then
+                        UIManager:unschedule(BooxCoverSync.instance._pending_ready_timer)
+                        BooxCoverSync.instance._pending_ready_timer = nil
+                    end
+                    if BooxCoverSync.instance._pending_page_timer then
+                        UIManager:unschedule(BooxCoverSync.instance._pending_page_timer)
+                        BooxCoverSync.instance._pending_page_timer = nil
+                    end
+                    BooxCoverSync.instance._pipeline_dirty = false
                     BooxCoverSync.instance:restoreFallback(false)
                 end
             end)
@@ -375,13 +441,89 @@ function BooxCoverSync:init()
     logger.info("[BooxCoverSync] Initialized (enabled: " .. tostring(self.enabled) .. ")")
 end
 
-function BooxCoverSync:onReaderReady()
-    UIManager:nextTick(function()
-        self:applyBookCover()
+function BooxCoverSync:cancelPendingPageTimer()
+    if self._pending_page_timer then
+        UIManager:unschedule(self._pending_page_timer)
+        self._pending_page_timer = nil
+    end
+end
+
+function BooxCoverSync:cancelPendingReadyTimer()
+    if self._pending_ready_timer then
+        UIManager:unschedule(self._pending_ready_timer)
+        self._pending_ready_timer = nil
+    end
+end
+
+function BooxCoverSync:schedulePagePipelineUpdate()
+    if not self.enabled or not self.use_screensaver_pipeline then return end
+    self:cancelPendingPageTimer()
+    local delay = self.PAGE_UPDATE_DEBOUNCE_S or 1.5
+    self._pending_page_timer = UIManager:scheduleIn(delay, function()
+        self._pending_page_timer = nil
+        if self._pipeline_dirty then
+            self:applyBookCover()
+        end
     end)
 end
 
+function BooxCoverSync:onReaderReady()
+    if not self.enabled then return end
+    self:cancelPendingReadyTimer()
+    local delay = self.READER_READY_DEFER_S or 1.5
+    if type(UIManager.scheduleIn) == "function" then
+        self._pending_ready_timer = UIManager:scheduleIn(delay, function()
+            self._pending_ready_timer = nil
+            self:applyBookCover()
+        end)
+    else
+        UIManager:nextTick(function()
+            self:applyBookCover()
+        end)
+    end
+end
+
+function BooxCoverSync:onPageUpdate(_pageno)
+    if not self.enabled or not self.use_screensaver_pipeline or not self.update_on_page_turn then return end
+    self._pipeline_dirty = true
+    self:schedulePagePipelineUpdate()
+end
+
+function BooxCoverSync:onSuspend()
+    -- Never run synchronous PNG encoding during Android suspend/pause (avoids 500ms Activity pause timeout).
+    self:cancelPendingPageTimer()
+end
+
+function BooxCoverSync:onPause()
+    self:cancelPendingPageTimer()
+end
+
+function BooxCoverSync:onResume()
+    if not self.enabled then return end
+    if not (ok_dev and Device) then ok_dev, Device = pcall(require, "device") end
+    if not (ok_dev and Device and Device.isAndroid and Device:isAndroid()) then
+        return
+    end
+    local schedule_repaint = UIManager.tickAfterNext or UIManager.nextTick
+    if type(schedule_repaint) == "function" then
+        schedule_repaint(UIManager, function()
+            if type(UIManager.setDirty) == "function" then
+                UIManager:setDirty("all", "partial")
+            end
+        end)
+    end
+    if self._pipeline_dirty and self.use_screensaver_pipeline and self.update_on_page_turn then
+        self:schedulePagePipelineUpdate()
+    end
+end
+
 function BooxCoverSync:onCloseDocument()
+    self:cancelPendingReadyTimer()
+    if self._pending_page_timer then
+        UIManager:unschedule(self._pending_page_timer)
+        self._pending_page_timer = nil
+    end
+    self._pipeline_dirty = false
     if self._pending_fallback_timer then
         UIManager:unschedule(self._pending_fallback_timer)
         self._pending_fallback_timer = nil
@@ -393,6 +535,12 @@ function BooxCoverSync:onCloseDocument()
 end
 
 function BooxCoverSync:onExit()
+    self:cancelPendingReadyTimer()
+    if self._pending_page_timer then
+        UIManager:unschedule(self._pending_page_timer)
+        self._pending_page_timer = nil
+    end
+    self._pipeline_dirty = false
     if self._pending_fallback_timer then
         UIManager:unschedule(self._pending_fallback_timer)
         self._pending_fallback_timer = nil
@@ -401,6 +549,12 @@ function BooxCoverSync:onExit()
 end
 
 function BooxCoverSync:onClose()
+    self:cancelPendingReadyTimer()
+    if self._pending_page_timer then
+        UIManager:unschedule(self._pending_page_timer)
+        self._pending_page_timer = nil
+    end
+    self._pipeline_dirty = false
     if self._pending_fallback_timer then
         UIManager:unschedule(self._pending_fallback_timer)
         self._pending_fallback_timer = nil
@@ -409,6 +563,12 @@ function BooxCoverSync:onClose()
 end
 
 function BooxCoverSync:onRestart()
+    self:cancelPendingReadyTimer()
+    if self._pending_page_timer then
+        UIManager:unschedule(self._pending_page_timer)
+        self._pending_page_timer = nil
+    end
+    self._pipeline_dirty = false
     if self._pending_fallback_timer then
         UIManager:unschedule(self._pending_fallback_timer)
         self._pending_fallback_timer = nil
@@ -432,6 +592,51 @@ function BooxCoverSync:addToMainMenu(menu_items)
                         self:saveSettings()
                         if touchmenu_instance and touchmenu_instance.updateItems then
                             pcall(touchmenu_instance.updateItems, touchmenu_instance)
+                        end
+                    end,
+                },
+                {
+                    text = _("Use KOReader sleep screen pipeline"),
+                    checked_func = function() return self.use_screensaver_pipeline end,
+                    keep_menu_open = true,
+                    callback = function(touchmenu_instance)
+                        self.use_screensaver_pipeline = not self.use_screensaver_pipeline
+                        self._last_applied_cover = nil
+                        self:saveSettings()
+                        if self.enabled and self.ui and self.ui.document and self.ui.document.file then
+                            self:applyBookCover()
+                        end
+                        if touchmenu_instance and touchmenu_instance.updateItems then
+                            pcall(touchmenu_instance.updateItems, touchmenu_instance)
+                        end
+                    end,
+                },
+                {
+                    text = _("Update screensaver on page turn"),
+                    checked_func = function() return self.update_on_page_turn end,
+                    keep_menu_open = true,
+                    callback = function(touchmenu_instance)
+                        self.update_on_page_turn = not self.update_on_page_turn
+                        if not self.update_on_page_turn then
+                            self:cancelPendingPageTimer()
+                            self._pipeline_dirty = false
+                        end
+                        self:saveSettings()
+                        if touchmenu_instance and touchmenu_instance.updateItems then
+                            pcall(touchmenu_instance.updateItems, touchmenu_instance)
+                        end
+                    end,
+                },
+                {
+                    text = _("Refresh screensaver now"),
+                    keep_menu_open = true,
+                    callback = function()
+                        if self.ui and self.ui.document and self.ui.document.file then
+                            self._last_applied_cover = nil
+                            self:applyBookCover()
+                            UIManager:show(Notification:new{ text = _("Screensaver refreshed.") })
+                        else
+                            UIManager:show(Notification:new{ text = _("No open document to render.") })
                         end
                     end,
                 },
