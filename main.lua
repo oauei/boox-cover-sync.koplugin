@@ -13,7 +13,6 @@ local _ = require("gettext")
 -- Hoisted optional modules
 local ok_dev, Device = pcall(require, "device")
 local ok_u, util = pcall(require, "util")
-local ok_fu, ffiutil = pcall(require, "ffi/util")
 local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
 local ok_ds, DocSettings = pcall(require, "docsettings")
 
