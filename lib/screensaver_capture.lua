@@ -269,32 +269,68 @@ function ScreensaverCapture.captureToFile(opts)
             end
         end
 
-        if type(Screensaver.setup) == "function" then
-            Screensaver:setup("suspend")
-        end
-
-        -- If RenderImage wasn't available or Screensaver uses image_file, inject manga cover path directly
-        if type(manga_cover) == "string" and manga_cover ~= "" then
-            local ss_type = Screensaver.screensaver_type
-            if (ss_type == nil or ss_type == "cover")
-                and not Screensaver.image
-                and not Screensaver.image_file
-            then
-                Screensaver.image_file = manga_cover
+        local function runScreensaverOnce()
+            captured_widget = nil
+            if type(Screensaver.setup) == "function" then
+                Screensaver:setup("suspend")
             end
+
+            -- If RenderImage wasn't available or Screensaver uses image_file, inject manga cover path directly
+            if type(manga_cover) == "string" and manga_cover ~= "" then
+                local ss_type = Screensaver.screensaver_type
+                if (ss_type == nil or ss_type == "cover")
+                    and not Screensaver.image
+                    and not Screensaver.image_file
+                then
+                    Screensaver.image_file = manga_cover
+                end
+            end
+
+            if type(Screensaver.show) ~= "function" then
+                error("Screensaver.show is not a function")
+            end
+            Screensaver.screensaver_widget = nil
+            Screensaver:show()
+
+            local w = captured_widget
+            if not (w and type(w.paintTo) == "function") then
+                w = Screensaver.screensaver_widget
+            end
+            if w and type(w.paintTo) == "function" then
+                return w
+            end
+            return nil
         end
 
-        if type(Screensaver.show) ~= "function" then
-            error("Screensaver.show is not a function")
-        end
-        Screensaver.screensaver_widget = nil
-        Screensaver:show()
+        local widget = runScreensaverOnce()
 
-        local widget = captured_widget
-        if not (widget and type(widget.paintTo) == "function") then
-            widget = Screensaver.screensaver_widget
+        -- If an orphan/uninstalled custom screensaver_type (e.g. "ascii_cover") produced no widget,
+        -- temporarily retry once as "cover" while preserving the user's original setting in restoreAll().
+        if not widget and Screensaver.screensaver_type ~= "cover"
+            and G_reader_settings
+            and type(G_reader_settings.readSetting) == "function"
+            and type(G_reader_settings.saveSetting) == "function"
+        then
+            if type(Screensaver.close) == "function" then
+                pcall(Screensaver.close, Screensaver)
+            end
+            if not restored_ss_type then
+                saved_ss_type = G_reader_settings:readSetting("screensaver_type")
+                restored_ss_type = true
+            end
+            pcall(G_reader_settings.saveSetting, G_reader_settings, "screensaver_type", "cover")
+            local cur_suspend = G_reader_settings:readSetting("suspend_screensaver_type")
+            if cur_suspend ~= nil and cur_suspend ~= "cover" then
+                if not restored_suspend_ss_type then
+                    saved_suspend_ss_type = cur_suspend
+                    restored_suspend_ss_type = true
+                end
+                pcall(G_reader_settings.saveSetting, G_reader_settings, "suspend_screensaver_type", "cover")
+            end
+            widget = runScreensaverOnce()
         end
-        if not (widget and type(widget.paintTo) == "function") then
+
+        if not widget then
             error(string.format(
                 "screensaver produced no paintable widget (type=%s, has_image=%s, has_image_file=%s, has_ui=%s)",
                 tostring(Screensaver.screensaver_type),
