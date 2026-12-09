@@ -264,6 +264,12 @@ function BooxCoverSync:applyBookCover(filepath)
     if self.use_screensaver_pipeline and ok_sc and ScreensaverCapture
         and type(ScreensaverCapture.captureToFile) == "function"
     then
+        if is_manga and series_cover and not self.update_on_page_turn
+            and self._last_pipeline_series_cover == series_cover
+            and not self._fallback_active and not self._pipeline_dirty
+        then
+            return
+        end
         local ok_cap, cap_err = ScreensaverCapture.captureToFile({
             ui = ui,
             filepath = filepath,
@@ -273,11 +279,13 @@ function BooxCoverSync:applyBookCover(filepath)
         })
         if ok_cap then
             self._last_applied_cover = nil
+            self._last_pipeline_series_cover = (is_manga and series_cover) or nil
             self._fallback_active = false
             self._pipeline_dirty = false
             logger.info("[BooxCoverSync] Rendered screensaver via KOReader pipeline to:", dest)
             return
         end
+        self._last_pipeline_series_cover = nil
         logger.warn("[BooxCoverSync] Screensaver pipeline failed (" .. tostring(cap_err) .. "), falling back to raw cover")
     end
 

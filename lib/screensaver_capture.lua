@@ -75,14 +75,27 @@ function ScreensaverCapture.captureToFile(opts)
         return false, "screen dimensions unavailable"
     end
 
-    -- Ensure KOReader has a valid screensaver_type on Android where the setting may be unset/disabled
+    -- Ensure KOReader has a valid widget-producing screensaver_type on Android (including suspend_screensaver_type)
+    local saved_ss_type = nil
+    local restored_ss_type = false
+    local saved_suspend_ss_type = nil
+    local restored_suspend_ss_type = false
     if opts.ensure_default_type ~= false and G_reader_settings
         and type(G_reader_settings.readSetting) == "function"
         and type(G_reader_settings.saveSetting) == "function"
     then
+        local show_msg = G_reader_settings:readSetting("screensaver_show_message")
         local current_type = G_reader_settings:readSetting("screensaver_type")
-        if current_type == nil or current_type == "disable" then
+        if current_type == nil or current_type == "disable" or (current_type == "message" and not show_msg) then
+            saved_ss_type = current_type
+            restored_ss_type = true
             pcall(G_reader_settings.saveSetting, G_reader_settings, "screensaver_type", "cover")
+        end
+        local suspend_type = G_reader_settings:readSetting("suspend_screensaver_type")
+        if suspend_type == "disable" or (suspend_type == "message" and not show_msg) then
+            saved_suspend_ss_type = suspend_type
+            restored_suspend_ss_type = true
+            pcall(G_reader_settings.saveSetting, G_reader_settings, "suspend_screensaver_type", "cover")
         end
     end
 
@@ -147,6 +160,12 @@ function ScreensaverCapture.captureToFile(opts)
         Screensaver.screensaver_widget = orig_ss_widget
         Device.screen_saver_mode = orig_screen_saver_mode
         Device.orig_rotation_mode = orig_device_rotation_mode
+        if restored_ss_type and G_reader_settings and type(G_reader_settings.saveSetting) == "function" then
+            pcall(G_reader_settings.saveSetting, G_reader_settings, "screensaver_type", saved_ss_type)
+        end
+        if restored_suspend_ss_type and G_reader_settings and type(G_reader_settings.saveSetting) == "function" then
+            pcall(G_reader_settings.saveSetting, G_reader_settings, "suspend_screensaver_type", saved_suspend_ss_type)
+        end
 
         Screen.getWidth = orig_get_width
         Screen.getHeight = orig_get_height
@@ -268,6 +287,7 @@ function ScreensaverCapture.captureToFile(opts)
         if type(Screensaver.show) ~= "function" then
             error("Screensaver.show is not a function")
         end
+        Screensaver.screensaver_widget = nil
         Screensaver:show()
 
         local widget = captured_widget
@@ -275,7 +295,13 @@ function ScreensaverCapture.captureToFile(opts)
             widget = Screensaver.screensaver_widget
         end
         if not (widget and type(widget.paintTo) == "function") then
-            error("screensaver produced no paintable widget")
+            error(string.format(
+                "screensaver produced no paintable widget (type=%s, has_image=%s, has_image_file=%s, has_ui=%s)",
+                tostring(Screensaver.screensaver_type),
+                tostring(Screensaver.image ~= nil),
+                tostring(Screensaver.image_file ~= nil),
+                tostring(Screensaver.ui ~= nil)
+            ))
         end
 
         local w = Screen:getWidth()
