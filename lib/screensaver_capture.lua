@@ -28,6 +28,7 @@ local function decodeImageFile(path)
 end
 
 local SCREEN_MUTED_METHODS = {
+    "clear",
     "refreshFull",
     "refreshUI",
     "refreshPartial",
@@ -86,7 +87,9 @@ function ScreensaverCapture.captureToFile(opts)
     then
         local show_msg = G_reader_settings:readSetting("screensaver_show_message")
         local current_type = G_reader_settings:readSetting("screensaver_type")
-        if current_type == nil or current_type == "disable" or (current_type == "message" and not show_msg) then
+        if current_type == nil or current_type == "disable" then
+            pcall(G_reader_settings.saveSetting, G_reader_settings, "screensaver_type", "cover")
+        elseif current_type == "message" and not show_msg then
             saved_ss_type = current_type
             restored_ss_type = true
             pcall(G_reader_settings.saveSetting, G_reader_settings, "screensaver_type", "cover")
@@ -129,6 +132,7 @@ function ScreensaverCapture.captureToFile(opts)
     local orig_get_height = Screen.getHeight
     local orig_get_size = Screen.getSize
     local orig_get_rotation = Screen.getRotationMode
+    local orig_screen_bb = Screen.bb
 
     local ok_ds, DocSettings = pcall(require, "docsettings")
     local orig_ds_find_cover = ok_ds and DocSettings and DocSettings.findCustomCoverFile or nil
@@ -147,13 +151,16 @@ function ScreensaverCapture.captureToFile(opts)
     local tmp_path = dest .. ".tmp"
 
     local function restoreAll()
+        -- Close Screensaver while Screen.bb is still pointing at offscreen_bb and Screen methods are muted
+        if type(Screensaver.close) == "function" then
+            pcall(Screensaver.close, Screensaver)
+        end
+
+        Screen.bb = orig_screen_bb
+
         if offscreen_bb and type(offscreen_bb.free) == "function" then
             pcall(offscreen_bb.free, offscreen_bb)
             offscreen_bb = nil
-        end
-
-        if type(Screensaver.close) == "function" then
-            pcall(Screensaver.close, Screensaver)
         end
 
         Screensaver._bcs_capturing = nil
@@ -213,6 +220,18 @@ function ScreensaverCapture.captureToFile(opts)
                 Screen[name] = function() end
             end
         end
+
+        -- Allocate off-screen BlitBuffer BEFORE driving Screensaver:setup/show and
+        -- swap Screen.bb so neither Screensaver nor third-party patches can ever clear
+        -- or paint over KOReader's live reader framebuffer.
+        local bb_type = (orig_screen_bb and type(orig_screen_bb.getType) == "function" and orig_screen_bb:getType())
+            or BlitBuffer.TYPE_BBRGB32
+            or BlitBuffer.TYPE_BB8
+        offscreen_bb = BlitBuffer.new(cap_w, cap_h, bb_type)
+        if not offscreen_bb then
+            error("failed to allocate off-screen BlitBuffer")
+        end
+        Screen.bb = offscreen_bb
 
         -- Spoof portrait geometry/rotation so Screensaver:show() never attempts
         -- to rotate the live Android window or reallocate Screen.bb in landscape.
@@ -344,14 +363,6 @@ function ScreensaverCapture.captureToFile(opts)
         local h = Screen:getHeight()
         if type(w) ~= "number" or type(h) ~= "number" or w <= 0 or h <= 0 then
             error("invalid screen dimensions")
-        end
-
-        local bb_type = (Screen.bb and type(Screen.bb.getType) == "function" and Screen.bb:getType())
-            or BlitBuffer.TYPE_BBRGB32
-            or BlitBuffer.TYPE_BB8
-        offscreen_bb = BlitBuffer.new(w, h, bb_type)
-        if not offscreen_bb then
-            error("failed to allocate off-screen BlitBuffer")
         end
 
         if type(offscreen_bb.fill) == "function" and BlitBuffer.COLOR_WHITE then
